@@ -82,7 +82,7 @@ npm run build        # 构建网页版到 dist/
 - [docs/release.md](docs/release.md)：桌面版发布与自动更新
 
 ## 友情链接
--[LINUX DO](linux.do) — 新的理想型社区
+- [LINUX DO](linux.do) — 新的理想型社区
 
 ## 声明
 
