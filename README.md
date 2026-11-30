@@ -81,6 +81,9 @@ npm run build        # 构建网页版到 dist/
 - [docs/netease-api.md](docs/netease-api.md)：网易云接口维护文档
 - [docs/release.md](docs/release.md)：桌面版发布与自动更新
 
+## 友情链接
+-[LINUX DO](linux.do) — 新的理想型社区
+
 ## 声明
 
 - 网易云音乐功能基于非官方接口（网页版使用 [NeteaseCloudMusicApi](https://www.npmjs.com/package/NeteaseCloudMusicApi)，桌面版为其 Rust 移植），与网易云音乐官方无关，仅供个人学习交流；接口随时可能变化。
