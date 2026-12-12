@@ -25,7 +25,8 @@ async function call<T = any>(fn: string, params: Record<string, unknown> = {}): 
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-ncm-cookie': cookie },
     body: JSON.stringify(params),
-  })
+    signal: AbortSignal.timeout(20e3), // 网络卡住时不至于一直等
+  }).catch((e) => { throw new Error((e as Error).name === 'TimeoutError' ? '网络超时' : `网络错误：${(e as Error).message}`) })
   const body = await r.json().catch(() => ({}))
   if (!r.ok) {
     if ((body?.code ?? r.status) === 301) suspect()
@@ -147,9 +148,19 @@ export async function userPlaylists(uid: number): Promise<PlaylistInfo[]> {
   const r = await call('user_playlist', { uid, limit: 60 })
   return (r.playlist || []).map(toPl)
 }
+/** 分批取完整个歌单（一次 500 首；超过 500 首的歌单如「我喜欢的音乐」以前只显示前 500 首） */
+const PAGE = 500, MAX_PAGES = 40 // 最多 2 万首
 export async function playlist(id: number, name: string): Promise<TrackList> {
-  const r = await call('playlist_track_all', { id, limit: 500 })
-  return { id: `ncm:pl:${id}`, name, tracks: (r.songs || []).map(toTrack) }
+  const tracks: Track[] = []
+  const seen = new Set<string>()
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const r = await call('playlist_track_all', { id, limit: PAGE, offset: page * PAGE })
+    const songs: RawSong[] = r.songs || []
+    for (const t of songs.map(toTrack)) if (!seen.has(t.key)) { seen.add(t.key); tracks.push(t) }
+    // 明显不满一批 = 到底了（小歌单只需一次请求）；只差几首可能是下架歌曲没返回，继续取下一批
+    if (songs.length < PAGE * 0.9) break
+  }
+  return { id: `ncm:pl:${id}`, name, tracks }
 }
 export async function daily(): Promise<TrackList> {
   const r = await call('recommend_songs')

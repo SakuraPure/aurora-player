@@ -498,6 +498,7 @@ addEventListener('keydown', (e) => {
   if (e.key === 'Escape') app.panelOpen ? app.closePanel() : backToWave()
   if (e.key === ' ') {
     e.preventDefault()
+    if (e.repeat) return // 按住不放时不反复切换
     ;(document.activeElement as HTMLElement | null)?.blur() // 避免空格同时触发聚焦中的按钮
     player.toggle()
   }
