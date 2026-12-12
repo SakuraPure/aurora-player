@@ -26,7 +26,8 @@ export class Player {
   private retried = false
 
   constructor() {
-    this.el.volume = +(localStorage.getItem('player.volume') ?? 0.8)
+    const vol = parseFloat(localStorage.getItem('player.volume') ?? '')
+    this.el.volume = vol >= 0 && vol <= 1 ? vol : 0.8 // 存的值损坏（NaN 等）时赋值会抛异常，整个播放器起不来
     this.el.addEventListener('ended', () => {
       if (this.mode === 'one') { this.el.currentTime = 0; this.spectrum.play().catch(() => {}) } else this.next(true)
     })
@@ -37,8 +38,7 @@ export class Player {
       this.started = false
       if (tr.source === 'ncm' && !this.retried) {
         this.retried = true
-        const at = this.time
-        this.play(tr, true).then(() => this.seek(at))
+        this.play(tr, true, this.time) // 直接从原位置起播，避免先从开头响一下再跳回
       } else {
         this.toast(`无法播放：${tr.title}`)
         this.skipAfterFail()
@@ -70,7 +70,8 @@ export class Player {
     this.emit()
   }
 
-  async play(tr: Track, auto = false, at = 0) {
+  /** start = false：只换好地址停在暂停状态（暂停时切换音质用） */
+  async play(tr: Track, auto = false, at = 0, start = true) {
     const my = ++this.token
     if (tr.key !== this.current?.key) this.retried = false
     this.started = false
@@ -102,7 +103,7 @@ export class Player {
           this.emit()
         }).catch(() => {})
       }
-      await this.spectrum.play(url, at)
+      await this.spectrum.play(url, at, start)
       if (my !== this.token) return
       this.fails = 0
       this.started = true
@@ -181,9 +182,7 @@ export class Player {
     this.emit()
     const tr = this.current
     if (!tr || tr.source !== 'ncm' || !this.spectrum.loaded) return
-    const at = this.time, was = this.playing
-    await this.play(tr, false, at)
-    if (!was) this.spectrum.pause()
+    await this.play(tr, false, this.time, this.playing) // 暂停时只换地址，不先播再停（会漏出一小段声音）
   }
 
   cycleMode() {

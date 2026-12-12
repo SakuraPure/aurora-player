@@ -33,13 +33,14 @@ export class Spectrum {
     this.analyser.connect(this.ctx.destination)
   }
 
-  /** at：换源后从该秒继续（切换音质时用） */
-  async play(url?: string, at = 0) {
+  /** at：换源后从该秒继续（切换音质时用）；start = false 时只换源、停在暂停状态 */
+  async play(url?: string, at = 0, start = true) {
     this.graph()
     if (url !== undefined) {
       this.el.src = url
       if (at > 0) this.el.currentTime = at // 元数据加载前设置 = 起播位置
     }
+    if (!start) return
     await this.ctx!.resume()
     await this.el.play()
   }

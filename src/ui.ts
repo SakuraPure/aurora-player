@@ -345,7 +345,8 @@ export function initUI(player: Player, hooks: UIHooks) {
     const known = new Set(localTracks.map((t) => t.key))
     try { await rescan() } catch (e) { return toast(`读取失败：${(e as Error).message}`) }
     // 没有音频的路径不记住
-    const empty = fresh.filter((p) => !localTracks.some((t) => t.path!.startsWith(p)))
+    const inside = (file: string, dir: string) => file === dir || file.startsWith(/[\\/]$/.test(dir) ? dir : dir + (dir.includes('\\') ? '\\' : '/'))
+    const empty = fresh.filter((p) => !localTracks.some((t) => inside(t.path!, p))) // 按目录边界判断：D:\Music 不包含 D:\Music 2
     if (empty.length) localPaths = localPaths.filter((p) => !empty.includes(p))
     savePaths()
     renderFolders()
