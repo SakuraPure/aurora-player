@@ -54,6 +54,33 @@ export class Player {
       ms.setActionHandler('nexttrack', () => this.next())
       ms.setActionHandler('seekto', (d) => d.seekTime !== undefined && this.seek(d.seekTime))
     }
+    this.watchOutput()
+  }
+
+  /** 音频输出设备的指纹：设备集合 + 当前默认设备。浏览器不给出设备 ID（未获媒体权限）时返回 null */
+  private async outputKey() {
+    try {
+      const outs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput')
+      if (!outs.some((d) => d.deviceId)) return null
+      const def = outs.find((d) => d.deviceId === 'default')
+      return outs.map((d) => d.deviceId).sort().join('|') + '#' + (def ? def.groupId + def.label : '')
+    } catch { return null }
+  }
+  /** 插拔耳机、连上蓝牙等导致输出设备切换时自动暂停：
+   *  系统音量按设备分别记忆，切换后声音可能以另一台设备的音量（比如 100%）突然放出来 */
+  private watchOutput() {
+    const md = navigator.mediaDevices
+    if (!md?.addEventListener) return
+    let key = this.outputKey()
+    md.addEventListener('devicechange', async () => {
+      const prev = await key
+      key = this.outputKey()
+      const now = await key
+      if (prev !== null && now !== null && prev === now) return // 变的不是输出设备（摄像头、麦克风等）
+      if (!this.playing) return
+      this.spectrum.pause()
+      this.toast('输出设备已切换，已暂停播放')
+    })
   }
 
   on(fn: () => void) { this.subs.add(fn) }
