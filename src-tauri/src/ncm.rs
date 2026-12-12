@@ -7,7 +7,10 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use num_bigint::BigUint;
 use rand::Rng;
 use serde_json::{Value, json};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DOMAIN: &str = "https://music.163.com";
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
@@ -18,7 +21,30 @@ const MODULUS: &str = "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb
 /// 这些 code 表示请求本身成功（扫码状态、部分业务码），与原库一致
 const OK_CODES: [i64; 9] = [200, 201, 302, 400, 502, 800, 801, 802, 803];
 
+/// 网络卡住时的上限：连接 8 秒、整个请求（含读完响应）15 秒，超时后前端照常报错 / 自动跳过
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// 歌单 trackIds 缓存：分批取歌单时后续批次不再重复拉取完整详情
+const TRACK_IDS_TTL: Duration = Duration::from_secs(60);
+const TRACK_IDS_CAP: usize = 16;
+
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+
+fn http_client(connect: Duration, total: Duration) -> reqwest::Client {
+    reqwest::Client::builder().gzip(true).connect_timeout(connect).timeout(total).build().expect("http client")
+}
+
+/// 网络错误转成给用户看的文字。注意不要带 "（code）" 后缀：前端靠它识别网易云的业务错误码（如 301 登录失效）
+fn net_err(e: reqwest::Error) -> String {
+    if e.is_timeout() { "网络超时".to_string() } else { format!("网络错误：{e}") }
+}
+
+/// 缓存键：歌单 id + 登录身份（cookie 的哈希，不在内存里留 cookie 明文）
+fn ids_key(id: &str, cookie: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    (id, cookie).hash(&mut h);
+    h.finish()
+}
 
 fn aes_cbc_b64(text: &[u8], key: &[u8; 16]) -> String {
     B64.encode(Aes128CbcEnc::new(key.into(), IV.into()).encrypt_padded_vec_mut::<Pkcs7>(text))
@@ -66,6 +92,7 @@ fn parse_cookie(s: &str) -> Vec<(String, String)> {
 pub struct Ncm {
     http: reqwest::Client,
     device: Vec<(String, String)>, // 每次启动生成一次的设备 cookie
+    track_ids: Mutex<Vec<(u64, Instant, Vec<String>)>>, // 歌单 trackIds 短期缓存（见 TRACK_IDS_TTL）
 }
 
 impl Ncm {
@@ -88,7 +115,7 @@ impl Ncm {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect();
-        Self { http: reqwest::Client::builder().gzip(true).build().expect("http client"), device, }
+        Self { http: http_client(CONNECT_TIMEOUT, TOTAL_TIMEOUT), device, track_ids: Mutex::default() }
     }
 
     /// 发一个 weapi 请求；返回 (响应 JSON, Set-Cookie 中的 name=value 列表)
@@ -118,7 +145,7 @@ impl Ncm {
             .form(&[("params", params), ("encSecKey", enc_sec_key)])
             .send()
             .await
-            .map_err(|e| format!("网络错误：{e}"))?;
+            .map_err(net_err)?;
         let set_cookie: Vec<String> = res
             .headers()
             .get_all("set-cookie")
@@ -126,7 +153,7 @@ impl Ncm {
             .filter_map(|v| v.to_str().ok()?.split(';').next().map(|s| s.trim().to_string()))
             .collect();
         let status = res.status().as_u16();
-        let text = res.text().await.map_err(|e| format!("网络错误：{e}"))?;
+        let text = res.text().await.map_err(net_err)?;
         let body: Value = serde_json::from_str(&text).map_err(|_| format!("网易云返回了无法解析的内容（HTTP {status}）"))?;
         let code = body["code"].as_i64().or_else(|| body["code"].as_str()?.parse().ok()).unwrap_or(status as i64);
         if !OK_CODES.contains(&code) {
@@ -134,6 +161,19 @@ impl Ncm {
             return Err(format!("{msg}（{code}）"));
         }
         Ok((body, set_cookie))
+    }
+
+    fn cached_ids(&self, key: u64) -> Option<Vec<String>> {
+        let c = self.track_ids.lock().unwrap();
+        c.iter().find(|(k, t, _)| *k == key && t.elapsed() < TRACK_IDS_TTL).map(|(_, _, v)| v.clone())
+    }
+    fn cache_ids(&self, key: u64, ids: Vec<String>) {
+        let mut c = self.track_ids.lock().unwrap();
+        c.retain(|(k, t, _)| *k != key && t.elapsed() < TRACK_IDS_TTL);
+        if c.len() >= TRACK_IDS_CAP {
+            c.remove(0);
+        }
+        c.push((key, Instant::now(), ids));
     }
 
     async fn req(&self, uri: &str, data: Value, cookie: &str) -> Result<Value, String> {
@@ -164,12 +204,25 @@ impl Ncm {
                 self.req("/api/song/lyric", json!({ "id": s("id"), "tv": -1, "lv": -1, "rv": -1, "kv": -1, "_nmclfl": 1 }), cookie).await
             }
             "playlist_track_all" => {
-                let detail = self.req("/api/v6/playlist/detail", json!({ "id": s("id"), "n": 100000, "s": 8 }), cookie).await?;
                 let (limit, offset) = (n("limit", 1000).max(0) as usize, n("offset", 0).max(0) as usize);
-                let ids: Vec<String> = detail["playlist"]["trackIds"]
-                    .as_array()
-                    .map(|a| a.iter().skip(offset).take(limit).filter_map(|t| t["id"].as_i64().map(|i| i.to_string())).collect())
-                    .unwrap_or_default();
+                // 前端分批取歌单：第一批总是取最新的详情，后续批次（offset > 0）复用刚取到的 trackIds
+                let key = ids_key(&s("id"), cookie);
+                let all = match self.cached_ids(key).filter(|_| offset > 0) {
+                    Some(all) => all,
+                    None => {
+                        let detail = self.req("/api/v6/playlist/detail", json!({ "id": s("id"), "n": 100000, "s": 8 }), cookie).await?;
+                        let all: Vec<String> = detail["playlist"]["trackIds"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|t| t["id"].as_i64().map(|i| i.to_string())).collect())
+                            .unwrap_or_default();
+                        self.cache_ids(key, all.clone());
+                        all
+                    }
+                };
+                let ids: Vec<String> = all.into_iter().skip(offset).take(limit).collect();
+                if ids.is_empty() {
+                    return Ok(json!({ "code": 200, "songs": [], "privileges": [] })); // 已经取完：不必再请求
+                }
                 self.req("/api/v3/song/detail", json!({ "c": ids_c(&ids) }), cookie).await
             }
             "recommend_songs" => self.req("/api/v3/discovery/recommend/songs", json!({}), cookie).await,
@@ -237,6 +290,39 @@ mod tests {
     #[test]
     fn aes_matches_original() {
         assert_eq!(weapi(r#"{"a":1}"#, b"abcdefghijklmnop").0, "Ho/4Pu1bYyrzwcnXPnTcXm1Gb04eSzwGSNb4NI3YqZY=");
+    }
+
+    #[test]
+    fn track_ids_cache() {
+        let ncm = Ncm::new();
+        let (a, b) = (ids_key("1", "MUSIC_U=x"), ids_key("1", "MUSIC_U=y"));
+        assert_ne!(a, b, "登录身份不同，缓存分开");
+        ncm.cache_ids(a, vec!["10".into(), "11".into()]);
+        assert_eq!(ncm.cached_ids(a), Some(vec!["10".into(), "11".into()]));
+        assert_eq!(ncm.cached_ids(b), None);
+        ncm.cache_ids(a, vec!["12".into()]);
+        assert_eq!(ncm.cached_ids(a), Some(vec!["12".into()]), "同一歌单覆盖旧值");
+        for i in 0..TRACK_IDS_CAP as u64 + 4 {
+            ncm.cache_ids(1000 + i, vec![]);
+        }
+        assert!(ncm.track_ids.lock().unwrap().len() <= TRACK_IDS_CAP, "有容量上限");
+    }
+
+    // 对方接受连接但一直不回数据：应在超时后返回 "网络超时"，而不是一直挂着
+    #[tokio::test]
+    async fn request_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = std::thread::spawn(move || {
+            let conns: Vec<_> = listener.incoming().take(1).collect();
+            std::thread::sleep(Duration::from_secs(5));
+            drop(conns);
+        });
+        let client = http_client(Duration::from_secs(1), Duration::from_millis(500));
+        let started = Instant::now();
+        let err = client.get(format!("http://{addr}/")).send().await.map_err(net_err).unwrap_err();
+        assert_eq!(err, "网络超时");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

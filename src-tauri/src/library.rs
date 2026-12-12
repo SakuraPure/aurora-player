@@ -4,6 +4,7 @@
 
 use lofty::prelude::*;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -35,14 +36,19 @@ fn is_audio(p: &Path) -> bool {
     AUDIO_EXT.contains(&ext_of(p).as_str())
 }
 
-fn walk(p: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+/// seen：已扫描过的目录（规范化路径）。符号链接 / 目录联接可能绕回上级目录，扫过的不再进入
+fn walk(p: &Path, out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, depth: u32) {
     if p.is_dir() {
         if depth > 16 {
             return;
         }
+        let Ok(canon) = p.canonicalize() else { return };
+        if !seen.insert(canon) {
+            return;
+        }
         if let Ok(rd) = std::fs::read_dir(p) {
             for e in rd.flatten() {
-                walk(&e.path(), out, depth + 1);
+                walk(&e.path(), out, seen, depth + 1);
             }
         }
     } else if is_audio(p) {
@@ -90,12 +96,14 @@ impl Library {
     /// 扫描全部已添加路径（每次都以前端传来的完整列表为准）
     pub fn scan(&self, paths: Vec<String>) -> Vec<LocalTrack> {
         let roots: Vec<PathBuf> = paths.iter().map(PathBuf::from).filter(|p| p.exists()).collect();
-        let mut files = Vec::new();
+        let (mut files, mut seen) = (Vec::new(), HashSet::new());
         for r in &roots {
-            walk(r, &mut files, 0);
+            walk(r, &mut files, &mut seen, 0);
         }
         files.sort();
-        files.dedup();
+        // 经不同路径（链接、重复添加的文件）到达的同一个文件只保留一份
+        let mut uniq = HashSet::new();
+        files.retain(|f| uniq.insert(f.canonicalize().unwrap_or_else(|_| f.clone())));
         *self.roots.lock().unwrap() = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
         files.iter().map(|f| read_track(f)).collect()
     }
@@ -119,13 +127,20 @@ impl Library {
             "webm" => "audio/webm",
             _ => "application/octet-stream",
         };
-        // Range: bytes=start-[end]
+        // Range: bytes=start-[end] 或 bytes=-N（最后 N 字节）；单次最多返回 CHUNK
+        // 没有 Range 头时按规范返回整个文件（WebView 的 <audio> 总会带 Range，实际走不到）
         let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok()).and_then(|v| {
             let (s, e) = v.strip_prefix("bytes=")?.split_once('-')?;
-            Some((s.parse::<u64>().ok()?, e.parse::<u64>().ok()))
+            let (s, e) = (s.trim(), e.trim());
+            if s.is_empty() {
+                let n = e.parse::<u64>().ok()?;
+                return Some((len.saturating_sub(n), (n > 0).then_some(len.saturating_sub(1))));
+            }
+            Some((s.parse::<u64>().ok()?, if e.is_empty() { Some(u64::MAX) } else { Some(e.parse::<u64>().ok()?) }))
         });
         let (start, end, partial) = match range {
-            Some((s, e)) if s < len => (s, e.unwrap_or(len - 1).min(len - 1).min(s + CHUNK - 1), true),
+            // end 为 None = bytes=-0；end < start = 范围倒置：都不可满足
+            Some((s, Some(e))) if s < len && e >= s => (s, e.min(len - 1).min(s + CHUNK - 1), true),
             Some(_) => {
                 return Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
@@ -218,10 +233,31 @@ mod tests {
         assert_eq!(r.body().len(), 100);
         let open = lib.media(&get(&url(&file), Some("bytes=0-")));
         assert_eq!(open.body().len() as u64, len);
+        let tail = lib.media(&get(&url(&file), Some("bytes=-100")));
+        assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(tail.headers()[header::CONTENT_RANGE], format!("bytes {}-{}/{len}", len - 100, len - 1).as_str());
+        assert_eq!(tail.body().len(), 100);
+        let whole = lib.media(&get(&url(&file), Some(&format!("bytes=-{}", len + 50))));
+        assert_eq!(whole.body().len() as u64, len, "后缀长度超过文件长度 = 整个文件");
+        for bad in ["bytes=-0", "bytes=200-100", &format!("bytes={len}-")] {
+            assert_eq!(lib.media(&get(&url(&file), Some(bad))).status(), StatusCode::RANGE_NOT_SATISFIABLE, "{bad}");
+        }
         assert_eq!(lib.media(&get(&url(&outside), None)).status(), StatusCode::FORBIDDEN, "已添加路径之外的文件不放行");
         assert_eq!(lib.cover(&get(&url(&file).replace("media.", "cover."), None)).status(), StatusCode::NOT_FOUND);
 
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_file(&outside).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_scanned_once() {
+        let dir = std::env::temp_dir().join(format!("aurora_loop_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        wav(&dir.join("a.wav"), 1);
+        std::os::unix::fs::symlink(&dir, dir.join("self")).unwrap(); // 指回自身的链接
+        let tracks = Library::default().scan(vec![dir.to_string_lossy().into_owned()]);
+        assert_eq!(tracks.len(), 1, "链接环里的同一首歌只出现一次");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
