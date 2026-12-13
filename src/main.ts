@@ -114,7 +114,7 @@ let offset = 0, offsetT = 0
 let barsT = 0 // 0 波形，1 柱形（点击波形区域进入）
 let hovered: number | null = null, hovered2D: number | null = null
 let pinned: number | null = null // 从曲库面板定位的音柱：滚动到位后弹出
-let mouseInside = false, downX = 0, downY = 0, lastPrimary = '', lastCta = ''
+let mouseInside = false, downX = 0, downY = 0, lastPrimary = '', lastCta = '', labelW = 0
 const ndc = new THREE.Vector2(9, 9)
 
 const barX = (i: number) => {
@@ -512,6 +512,7 @@ ui.back.addEventListener('click', backToWave)
 function resize() {
   const w = innerWidth, h = innerHeight
   if (!w || !h) return // 窗口最小化 / 面板隐藏时可能是 0×0：跳过，否则比例为 NaN 会污染所有平滑状态
+  const oldSlot = L.slot
   renderer.setSize(w, h)
   camera.aspect = w / h
   camera.updateProjectionMatrix()
@@ -520,6 +521,8 @@ function resize() {
   L.rowW = Math.min(L.visW * 0.84, L.visH * 2.3)
   L.x0 = -L.rowW / 2
   L.slot = L.rowW / N
+  // 滚动位置是世界坐标：音柱间距变了要按比例换算，否则改变窗口大小（最大化、迷你模式）后翻到的歌会跳到别处
+  if (oldSlot > 0) { offset *= L.slot / oldSlot; offsetT *= L.slot / oldSlot }
   L.amp = L.visH * 0.21
   L.cover = Math.min(L.visH * 0.34, L.visW * 0.27)
   L.barW = L.slot * (1 - GAP)
@@ -658,20 +661,29 @@ function tick(now: number) {
       ui.lbArtist.textContent = ptr.artist
       ui.lbDur.textContent = ptr.dur ? fmt(ptr.dur) : ''
       lastPrimary = key
+      labelW = 0
     }
     const isCur = ptr.key === player.current?.key
     const cta = !isCur ? '点击播放' : player.loading ? '加载中…' : player.playing ? '正在播放 · 点击暂停' : '已暂停 · 点击继续'
-    if (cta !== lastCta) { ui.lbCta.textContent = cta; lastCta = cta }
+    if (cta !== lastCta) { ui.lbCta.textContent = cta; lastCta = cta; labelW = 0 }
     ui.label.classList.toggle('playing', isCur && player.playing)
     primary.mesh.updateMatrix()
-    const lw = ui.label.offsetWidth
+    // 内容变了才重新测量宽度：每帧读 offsetWidth 会强制重排
+    const lw = labelW ||= ui.label.offsetWidth
     const sxOf = (sd: number) => {
       corner.set(0.5 * sd, 0.5, 0.5).applyMatrix4(primary.mesh.matrix).project(camera)
       return (corner.x * 0.5 + 0.5) * innerWidth + sd * 28
     }
+    const room = (sd: number, x: number) => (sd > 0 ? innerWidth - 20 - x : x - 20) // 该侧可用宽度
     let side = primary.side
     let sx = sxOf(side)
-    if ((side > 0 && sx + lw > innerWidth - 20) || (side < 0 && sx - lw < 20)) sx = sxOf((side = -side))
+    if (room(side, sx) < lw) {
+      const ox = sxOf(-side)
+      if (room(-side, ox) > room(side, sx)) { side = -side; sx = ox }
+      // 两侧都放不下（窄窗口）：留在空间较大的一侧，并限制在窗口内（盖住封面边缘总比文字被切掉好）
+      if (room(side, sx) < lw) sx = side > 0 ? Math.max(20, innerWidth - 20 - lw) : Math.min(innerWidth - 20, 20 + lw)
+    }
+    corner.set(0.5 * side, 0.5, 0.5).applyMatrix4(primary.mesh.matrix).project(camera)
     const sy = clamp((-corner.y * 0.5 + 0.5) * innerHeight, 80, innerHeight - 300)
     ui.label.style.transform = `translate(${sx}px, ${sy}px) translateX(${side > 0 ? 0 : -100}%)`
     ui.label.classList.add('show')
