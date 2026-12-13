@@ -90,11 +90,11 @@ const cards: Card[] = Array.from({ length: 8 }, () => {
   const u = { uTex: { value: blankTex }, uCover: { value: 0 }, uDim: { value: 1 } }
   const su = { uExt: { value: new THREE.Vector2() }, uHalf: { value: new THREE.Vector2() }, uBlur: { value: 0.1 }, uAlpha: { value: 0 } }
   const mesh = new THREE.Mesh(cardGeo, new THREE.ShaderMaterial({ vertexShader: SH.cardVert, fragmentShader: SH.cardFrag, uniforms: u }))
+  // 投影是透明物体：three.js 先画完所有不透明物体（封面卡片）才画透明物体，renderOrder 管不到两组之间的先后。
+  // 关掉深度测试时投影会整块盖在封面上，把封面压暗；开启后投影（z = -0.01，在卡片后方）被卡片挡住的部分不再画出
   const shadow = new THREE.Mesh(planeGeo, new THREE.ShaderMaterial({
-    vertexShader: SH.shadowVert, fragmentShader: SH.shadowFrag, uniforms: su, transparent: true, depthTest: false, depthWrite: false,
+    vertexShader: SH.shadowVert, fragmentShader: SH.shadowFrag, uniforms: su, transparent: true, depthTest: true, depthWrite: false,
   }))
-  shadow.renderOrder = 0
-  mesh.renderOrder = 1
   mesh.visible = shadow.visible = false
   scene.add(shadow, mesh)
   return { id: 0, p: 0, v: 0, target: 0, side: 1, active: false, entry: null, fade: 0, rect: { x: 0, y: 0, w: 0, h: 0 }, mesh, shadow, u, su }
