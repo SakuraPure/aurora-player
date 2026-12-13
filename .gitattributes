@@ -1,0 +1,8 @@
+# 文本文件统一用 LF 换行（Windows 上检出也不会变成 CRLF，避免整文件 diff）
+* text=auto eol=lf
+
+# 二进制文件：不做换行转换，也不显示文本 diff
+*.png   binary
+*.ico   binary
+*.icns  binary
+*.webp  binary
